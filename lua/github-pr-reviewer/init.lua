@@ -3,6 +3,9 @@ local M = {}
 local github = require("github-pr-reviewer.github")
 local git = require("github-pr-reviewer.git")
 local ui = require("github-pr-reviewer.ui")
+local diff_highlights = require("github-pr-reviewer.diff_highlights")
+
+diff_highlights.setup()
 
 M.config = {
   branch_prefix = "reviewing_",
@@ -889,15 +892,6 @@ get_inline_diff = function(file_path, status, callback)
   })
 end
 
--- Helper to get syntax-highlighted chunks for a line
-local function get_syntax_highlights(text, filetype)
-  -- Simply return text with DiffDelete highlight, preserving indentation
-  -- Note: Syntax highlighting for deleted lines was removed due to severe performance issues
-  -- (vim.inspect_pos() for every character was extremely slow)
-  -- Return text without prefix, preserving original indentation
-  return { { text, "DiffDelete" } }
-end
-
 local function clear_inline_diff_state(bufnr)
   M._inline_diff_request_ids[bufnr] = nil
   M._buffer_stats[bufnr] = nil
@@ -918,10 +912,13 @@ local function display_inline_diff(bufnr, hunks)
 
   vim.api.nvim_buf_clear_namespace(bufnr, diff_ns_id, 0, -1)
 
-  -- Get the filetype for syntax highlighting
-  local filetype = vim.bo[bufnr].filetype or ""
+  local removed = {}
+  if vim.tbl_contains(hunks, function(hunk) return #hunk.removed_lines > 0 end, { predicate = true }) then
+    removed = diff_highlights.removed_lines(bufnr, hunks)
+  end
+  local line_count = vim.api.nvim_buf_line_count(bufnr)
 
-  for _, hunk in ipairs(hunks) do
+  for index, hunk in ipairs(hunks) do
     local new_line = hunk.new_start
 
     -- Show removed lines as virtual text above the first added line
@@ -931,30 +928,20 @@ local function display_inline_diff(bufnr, hunks)
       -- the deletions above the first addition.
       local line_idx = hunk.new_count == 0 and new_line or (new_line - 1)
 
-      local virt_lines = {}
-      for _, removed in ipairs(hunk.removed_lines) do
-        -- Get syntax-highlighted chunks for the removed line
-        local chunks = get_syntax_highlights(removed, filetype)
-        table.insert(virt_lines, chunks)
-      end
-
-      -- Place virtual lines above the first new line
-      if line_idx >= 0 and line_idx < vim.api.nvim_buf_line_count(bufnr) then
-        vim.api.nvim_buf_set_extmark(bufnr, diff_ns_id, line_idx, 0, {
-          virt_lines_above = true,
-          virt_lines = virt_lines,
-        })
-      end
+      vim.api.nvim_buf_set_extmark(bufnr, diff_ns_id, math.min(line_idx, line_count - 1), 0, {
+        virt_lines_above = line_idx < line_count,
+        virt_lines = removed[index],
+      })
     end
 
     -- Highlight added/modified lines
     for i = 0, hunk.new_count - 1 do
       local line_idx = new_line + i - 1
-      if line_idx >= 0 and line_idx < vim.api.nvim_buf_line_count(bufnr) then
+      if line_idx >= 0 and line_idx < line_count then
         vim.api.nvim_buf_set_extmark(bufnr, diff_ns_id, line_idx, 0, {
-          line_hl_group = "DiffAdd",
+          line_hl_group = "PRReviewDiffAdd",
           sign_text = "+",
-          sign_hl_group = "DiffAdd",
+          sign_hl_group = "PRReviewCountAdd",
         })
       end
     end
@@ -1248,6 +1235,8 @@ local function create_split_view(current_bufnr, file_path)
     vim.cmd("diffthis")
     vim.wo.foldenable = false -- Disable folding
   end)
+  local left_winhl = diff_highlights.apply_split(left_win, "PRReviewDiffDelete")
+  local right_winhl = diff_highlights.apply_split(right_win, "PRReviewDiffAdd")
 
   -- Force diff update
   vim.cmd("diffupdate")
@@ -1263,6 +1252,8 @@ local function create_split_view(current_bufnr, file_path)
     current_buf = current_bufnr,
     left_win = left_win,
     right_win = right_win,
+    left_winhl = left_winhl,
+    right_winhl = right_winhl,
     original_win = current_win,
     file_path = file_path,
   }
@@ -1277,11 +1268,13 @@ restore_unified_view = function()
 
   -- Disable diff mode
   if vim.api.nvim_win_is_valid(state.left_win) then
+    vim.wo[state.left_win].winhighlight = state.left_winhl
     vim.api.nvim_win_call(state.left_win, function()
       vim.cmd("diffoff")
     end)
   end
   if vim.api.nvim_win_is_valid(state.right_win) then
+    vim.wo[state.right_win].winhighlight = state.right_winhl
     vim.api.nvim_win_call(state.right_win, function()
       vim.cmd("diffoff")
     end)
@@ -1483,6 +1476,33 @@ local function render_review_buffer()
     end
   end
 
+  local function add_file_row(file, name, indent)
+    table.insert(M._review_files_ordered, file)
+    local status_icon = file.status == "M" and "M" or
+        (file.status == "A" and "A" or (file.status == "D" and "D" or "N"))
+    local viewed_icon = file.viewed and (M.config.show_icons and "✓" or "[V]") or
+        (M.config.show_icons and "○" or "[ ]")
+    local prefix = string.format("%s%s %s ", indent, viewed_icon, status_icon)
+    local current = file.path == current_file_path
+    local indicator = current and (M.config.show_icons and " ➤" or " >") or ""
+    local row = #lines
+    table.insert(lines, prefix .. name .. indicator)
+    file_map[row + 1] = file
+
+    if current then
+      table.insert(highlights, { line = row, hl_group = "CursorLine" })
+      table.insert(highlights, { line = row, hl_group = "Search", start_col = #prefix, end_col = #prefix + #name })
+    elseif file.viewed then
+      table.insert(highlights, { line = row, hl_group = "Comment" })
+    elseif file.status == "A" or file.status == "N" then
+      table.insert(highlights, { line = row, hl_group = "DiffAdd" })
+    elseif file.status == "D" then
+      table.insert(highlights, { line = row, hl_group = "DiffDelete" })
+    elseif file.status == "M" then
+      table.insert(highlights, { line = row, hl_group = "DiffChange" })
+    end
+  end
+
   -- Group and sort
   if cfg.group_by_directory then
     local grouped = group_files_by_directory(filtered_files)
@@ -1503,51 +1523,7 @@ local function render_review_buffer()
       -- Only show files if directory is not collapsed
       if not is_collapsed then
         for _, file in ipairs(grouped[dir]) do
-          -- Add to ordered list
-          table.insert(M._review_files_ordered, file)
-
-          local filename = file.path:match("[^/]+$")
-          local status_icon = file.status == "M" and "M" or
-              (file.status == "A" and "A" or (file.status == "D" and "D" or "N"))
-          local viewed_icon = file.viewed and (M.config.show_icons and "✓" or "[V]") or
-              (M.config.show_icons and "○" or "[ ]")
-          local stats_str = string.format("+%d ~%d -%d", file.stats.additions, file.stats.modifications,
-            file.stats.deletions)
-
-          -- Add indicator for current file
-          local current_indicator = ""
-          if current_file_path and file.path == current_file_path then
-            current_indicator = M.config.show_icons and " ➤" or " >"
-          end
-
-          local line = string.format("  %s %s %s  %s%s", viewed_icon, status_icon, filename, stats_str, current_indicator)
-          local line_idx = #lines + 1
-          table.insert(lines, line)
-          file_map[line_idx] = file
-
-          -- Calculate filename position in the line for highlighting
-          local filename_start = string.len("  " .. viewed_icon .. " " .. status_icon .. " ")
-          local filename_end = filename_start + string.len(filename)
-
-          -- Highlight based on status or if current file
-          if current_file_path and file.path == current_file_path then
-            -- Highlight entire line for current file
-            table.insert(highlights, { line = line_idx - 1, hl_group = "CursorLine" })
-            -- Highlight filename with special color
-            table.insert(highlights,
-              { line = line_idx - 1, hl_group = "Search", start_col = filename_start, end_col = filename_end })
-          else
-            -- Apply viewed dimming
-            if file.viewed then
-              table.insert(highlights, { line = line_idx - 1, hl_group = "Comment" })
-            elseif file.status == "A" or file.status == "N" then
-              table.insert(highlights, { line = line_idx - 1, hl_group = "DiffAdd" })
-            elseif file.status == "D" then
-              table.insert(highlights, { line = line_idx - 1, hl_group = "DiffDelete" })
-            elseif file.status == "M" then
-              table.insert(highlights, { line = line_idx - 1, hl_group = "DiffChange" })
-            end
-          end
+          add_file_row(file, file.path:match("[^/]+$"), "  ")
         end
       end -- end of if not is_collapsed
       table.insert(lines, "")
@@ -1555,50 +1531,7 @@ local function render_review_buffer()
   else
     -- Flat list
     for _, file in ipairs(filtered_files) do
-      -- Add to ordered list
-      table.insert(M._review_files_ordered, file)
-
-      local status_icon = file.status == "M" and "M" or
-          (file.status == "A" and "A" or (file.status == "D" and "D" or "N"))
-      local viewed_icon = file.viewed and (M.config.show_icons and "✓" or "[V]") or
-          (M.config.show_icons and "○" or "[ ]")
-      local stats_str = string.format("+%d ~%d -%d", file.stats.additions, file.stats.modifications, file.stats
-        .deletions)
-
-      -- Add indicator for current file
-      local current_indicator = ""
-      if current_file_path and file.path == current_file_path then
-        current_indicator = M.config.show_icons and " ➤" or " >"
-      end
-
-      local line = string.format("%s %s %s  %s%s", viewed_icon, status_icon, file.path, stats_str, current_indicator)
-      local line_idx = #lines + 1
-      table.insert(lines, line)
-      file_map[line_idx] = file
-
-      -- Calculate file path position in the line for highlighting
-      local filepath_start = string.len(viewed_icon .. " " .. status_icon .. " ")
-      local filepath_end = filepath_start + string.len(file.path)
-
-      -- Highlight based on status or if current file
-      if current_file_path and file.path == current_file_path then
-        -- Highlight entire line for current file
-        table.insert(highlights, { line = line_idx - 1, hl_group = "CursorLine" })
-        -- Highlight filepath with special color
-        table.insert(highlights,
-          { line = line_idx - 1, hl_group = "Search", start_col = filepath_start, end_col = filepath_end })
-      else
-        -- Apply viewed dimming
-        if file.viewed then
-          table.insert(highlights, { line = line_idx - 1, hl_group = "Comment" })
-        elseif file.status == "A" or file.status == "N" then
-          table.insert(highlights, { line = line_idx - 1, hl_group = "DiffAdd" })
-        elseif file.status == "D" then
-          table.insert(highlights, { line = line_idx - 1, hl_group = "DiffDelete" })
-        elseif file.status == "M" then
-          table.insert(highlights, { line = line_idx - 1, hl_group = "DiffChange" })
-        end
-      end
+      add_file_row(file, file.path, "")
     end
   end
 
@@ -1617,6 +1550,24 @@ local function render_review_buffer()
     else
       -- Highlight entire line
       vim.api.nvim_buf_add_highlight(M._review_buffer, ns, hl.hl_group, hl.line, 0, -1)
+    end
+  end
+
+  for row, file in pairs(file_map) do
+    if not file.is_directory then
+      local stats = file.stats
+      vim.api.nvim_buf_set_extmark(M._review_buffer, ns, row - 1, 0, {
+        virt_text = {
+          { " " },
+          { string.format("+%d", stats.additions), "PRReviewCountAdd" },
+          { " " },
+          { string.format("~%d", stats.modifications), "PRReviewCountChange" },
+          { " " },
+          { string.format("-%d", stats.deletions), "PRReviewCountDelete" },
+        },
+        virt_text_pos = "right_align",
+        hl_mode = "combine",
+      })
     end
   end
 
@@ -1708,9 +1659,9 @@ open_file_safe = function(file, split_cmd)
             local line_count = vim.api.nvim_buf_line_count(buf)
             for i = 0, line_count - 1 do
               vim.api.nvim_buf_set_extmark(buf, deleted_ns, i, 0, {
-                line_hl_group = "DiffDelete",
+                line_hl_group = "PRReviewDiffDelete",
                 sign_text = "-",
-                sign_hl_group = "DiffDelete",
+                sign_hl_group = "PRReviewCountDelete",
               })
             end
 
@@ -2447,36 +2398,6 @@ local function update_hunk_navigation_hints()
   if hint_text ~= "" then
     local line_idx = cursor_line - 1
     if line_idx >= 0 and line_idx < vim.api.nvim_buf_line_count(bufnr) then
-      local line_bg = nil
-
-      -- In split mode, use vim's diff highlight groups
-      if M._diff_view_mode == "split" then
-        -- Get the diff highlight from vim's native diff mode
-        local diff_hl = vim.fn.diff_hlID(cursor_line, 1)
-        if diff_hl > 0 then
-          local hl_name = vim.fn.synIDattr(diff_hl, "name")
-          if hl_name and hl_name ~= "" then
-            local hl = vim.api.nvim_get_hl(0, { name = hl_name, link = false })
-            line_bg = hl.bg
-          end
-        end
-      else
-        -- In unified mode, check extmarks for line highlight
-        local extmarks = vim.api.nvim_buf_get_extmarks(bufnr, diff_ns_id, { line_idx, 0 }, { line_idx, -1 }, { details = true })
-
-        for _, mark in ipairs(extmarks) do
-          local details = mark[4]
-          if details and details.line_hl_group then
-            -- Get the background from the line highlight group
-            local hl = vim.api.nvim_get_hl(0, { name = details.line_hl_group, link = false })
-            if hl.bg then
-              line_bg = hl.bg
-            end
-            break
-          end
-        end
-      end
-
       -- Create custom highlight group for hints
       -- Use a bright color (from DiagnosticWarn or Number) with bold
       local warn_hl = vim.api.nvim_get_hl(0, { name = "DiagnosticWarn", link = false })
@@ -2484,13 +2405,13 @@ local function update_hunk_navigation_hints()
 
       vim.api.nvim_set_hl(0, "PRHint", {
         fg = hint_fg,
-        bg = line_bg, -- Use the line's background (or nil for transparent)
         bold = true,
       })
 
       vim.api.nvim_buf_set_extmark(bufnr, hunk_hints_ns_id, line_idx, 0, {
         virt_text = { { hint_text, "PRHint" } },
         virt_text_pos = "eol",
+        hl_mode = "combine",
       })
     end
   end
@@ -2532,7 +2453,7 @@ load_changes_for_buffer = function(bufnr)
             if line_idx >= 0 and line_idx < vim.api.nvim_buf_line_count(bufnr) then
               vim.api.nvim_buf_set_extmark(bufnr, changes_ns_id, line_idx, 0, {
                 sign_text = "│",
-                sign_hl_group = "DiffAdd",
+                sign_hl_group = "PRReviewCountAdd",
               })
             end
           end
@@ -2702,37 +2623,6 @@ local function display_comments(bufnr, comments)
 
       text = text .. reactions_text
 
-      -- Get background color from the current line's highlight
-      local line_bg = nil
-
-      -- In split mode, use vim's diff highlight groups
-      if M._diff_view_mode == "split" then
-        -- Get the diff highlight from vim's native diff mode
-        local diff_hl = vim.fn.diff_hlID(line, 1)
-        if diff_hl > 0 then
-          local hl_name = vim.fn.synIDattr(diff_hl, "name")
-          if hl_name and hl_name ~= "" then
-            local hl = vim.api.nvim_get_hl(0, { name = hl_name, link = false })
-            line_bg = hl.bg
-          end
-        end
-      else
-        -- In unified mode, check extmarks for line highlight
-        local extmarks = vim.api.nvim_buf_get_extmarks(bufnr, diff_ns_id, { line_idx, 0 }, { line_idx, -1 }, { details = true })
-
-        for _, mark in ipairs(extmarks) do
-          local details = mark[4]
-          if details and details.line_hl_group then
-            -- Get the background from the line highlight group
-            local hl = vim.api.nvim_get_hl(0, { name = details.line_hl_group, link = false })
-            if hl.bg then
-              line_bg = hl.bg
-            end
-            break
-          end
-        end
-      end
-
       -- Create custom highlight group for comment indicator
       local base_hl_name, custom_hl_name
       if has_local_draft then
@@ -2747,21 +2637,12 @@ local function display_comments(bufnr, comments)
       end
       local base_hl = vim.api.nvim_get_hl(0, { name = base_hl_name, link = false })
 
-      -- Use line background, or fallback to Normal background if no diff
-      local comment_bg = line_bg
-      if not comment_bg then
-        local normal_hl = vim.api.nvim_get_hl(0, { name = "Normal", link = false })
-        comment_bg = normal_hl.bg
-      end
-
-      vim.api.nvim_set_hl(0, custom_hl_name, {
-        fg = base_hl.fg,
-        bg = comment_bg,
-      })
+      vim.api.nvim_set_hl(0, custom_hl_name, { fg = base_hl.fg })
 
       vim.api.nvim_buf_set_extmark(bufnr, ns_id, line_idx, 0, {
         virt_text = { { text, custom_hl_name } },
         virt_text_pos = "eol",
+        hl_mode = "combine",
       })
     end
   end
